@@ -65,27 +65,38 @@ public final class Trends {
             String src = null;
             StringBuilder diag = new StringBuilder();
             int y = Calendar.getInstance().get(Calendar.YEAR);
-            // Codes pays acceptés par YouTube Charts : minuscules sur le site, majuscules dans NewPipe
-            String[] codes = WORLD.equals(country) ? new String[]{"global"} : new String[]{country.toLowerCase(), country.toUpperCase()};
-            // Toutes langues confondues ; sorties récentes uniquement (moins de 2 ans, puis 4 ans si la liste est trop courte)
-            search:
-            for (int minYear : new int[]{y - 2, y - 4}) {
-                for (String type : new String[]{"TRACKS", "TRENDING_VIDEOS"}) {
-                    for (String code : codes) {
+            // 1. Classements YouTube Music (music.youtube.com, même accès que la lecture des chansons)
+            try {
+                out = musicCharts(country);
+                src = "Classement YouTube Music";
+                if (out.size() < 10) diag.append("YouTube Music : ").append(out.size()).append(" titres\n");
+            } catch (Exception e) { diag.append("YouTube Music : ").append(e.getMessage()).append('\n'); }
+            // 2. YouTube Charts (clé et version lues sur la page du site, sinon refus HTTP 403)
+            if (out == null || out.size() < 10) {
+                String code = WORLD.equals(country) ? "global" : country.toLowerCase();
+                String[] page = null;
+                try { page = chartsPage(code); } catch (Exception e) { diag.append("Page Charts : ").append(e.getMessage()).append('\n'); }
+                search:
+                for (int minYear : new int[]{y - 2, y - 4}) {
+                    for (String type : new String[]{"TRACKS", "TRENDING_VIDEOS"}) {
                         try {
-                            out = charts(code, type, minYear);
+                            out = charts(code, type, minYear, page);
                             src = "TRACKS".equals(type) ? "Top titres de la semaine" : "Clips tendance";
                             if (out.size() >= 10) break search;
-                            diag.append(type).append(' ').append(code).append(" : ").append(out.size()).append(" titres\n");
+                            diag.append(type).append(" : ").append(out.size()).append(" titres\n");
                         } catch (Exception e) {
-                            diag.append(type).append(' ').append(code).append(" : ").append(e.getMessage()).append('\n');
+                            diag.append(type).append(" : ").append(e.getMessage()).append('\n');
+                            if (String.valueOf(e.getMessage()).contains("403")) break search;
                         }
                     }
                 }
             }
             if ((out == null || out.size() < 10) && !WORLD.equals(country)) {
-                try { out = kiosk(country, y - 4); src = "Clips tendance (NewPipe)"; }
-                catch (Exception e) { diag.append("Kiosque : ").append(e.getMessage()).append('\n'); }
+                try {
+                    out = kiosk(country, y - 4);
+                    src = "Clips tendance (NewPipe)";
+                    if (out.size() < 10) diag.append("Kiosque : ").append(out.size()).append(" titres\n");
+                } catch (Exception e) { diag.append("Kiosque : ").append(e.getMessage()).append('\n'); }
             }
             if (out == null || out.size() < 10) {
                 try { out = topPlaylist(country); src = "Top 100 YouTube Music"; }
@@ -109,9 +120,116 @@ public final class Trends {
 
     // ---------- YouTube Charts ----------
 
-    private static List<Song> charts(String country, String type, int minYear) throws Exception {
+    private static final String UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0";
+    private static final String CONSENT = "SOCS=CAE=";
+
+    private static String get(String url) throws Exception {
+        Request req = new Request.Builder().url(url).header("User-Agent", UA).header("Cookie", CONSENT)
+                .header("Accept-Language", "fr-FR,fr;q=0.9").build();
+        try (Response r = new OkHttpClient().newCall(req).execute()) {
+            if (r.code() != 200 || r.body() == null) throw new Exception("HTTP " + r.code());
+            return r.body().string();
+        }
+    }
+
+    private static String post(String url, JSONObject body, String origin, String clientId, String version, String visitor) throws Exception {
+        Request.Builder b = new Request.Builder()
+                .url(url)
+                .post(RequestBody.create(body.toString().getBytes(StandardCharsets.UTF_8), MediaType.parse("application/json")))
+                .header("Origin", origin)
+                .header("Referer", origin + "/")
+                .header("Cookie", CONSENT)
+                .header("X-YouTube-Client-Name", clientId)
+                .header("X-YouTube-Client-Version", version)
+                .header("User-Agent", UA);
+        if (visitor != null) b.header("X-Goog-Visitor-Id", visitor);
+        try (Response r = new OkHttpClient().newCall(b.build()).execute()) {
+            if (r.code() != 200 || r.body() == null) throw new Exception("HTTP " + r.code());
+            return r.body().string();
+        }
+    }
+
+    private static String grab(String html, String key) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"" + key + "\"\\s*:\\s*\"([^\"]+)\"").matcher(html);
+        return m.find() ? m.group(1) : null;
+    }
+
+    /** {clé API, version client, visitorData} lus sur la page charts.youtube.com. */
+    private static String[] chartsPage(String code) throws Exception {
+        String html = get("https://charts.youtube.com/charts/TopSongs/" + code + "/weekly");
+        return new String[]{grab(html, "INNERTUBE_API_KEY"), grab(html, "INNERTUBE_CLIENT_VERSION"), grab(html, "VISITOR_DATA")};
+    }
+
+    // ---------- YouTube Music : page Classements ----------
+
+    /** Ouvre la page Classements de YouTube Music et lit la playlist officielle la plus complète (Top 100). */
+    private static List<Song> musicCharts(String country) throws Exception {
+        YtAudio.ensureInit();
+        String version = null;
+        try { version = org.schabi.newpipe.extractor.services.youtube.YoutubeParsingHelper.getYoutubeMusicClientVersion(); } catch (Exception ignored) { }
+        if (version == null) version = "1.20241127.01.00";
+        JSONObject client = new JSONObject().put("clientName", "WEB_REMIX").put("clientVersion", version)
+                .put("hl", "fr").put("gl", "FR").put("utcOffsetMinutes", 0);
+        JSONObject body = new JSONObject()
+                .put("context", new JSONObject().put("client", client))
+                .put("browseId", "FEmusic_charts")
+                .put("formData", new JSONObject().put("selectedValues", new JSONArray().put(WORLD.equals(country) ? "ZZ" : country.toUpperCase())));
+        String json = post("https://music.youtube.com/youtubei/v1/browse?prettyPrint=false", body, "https://music.youtube.com", "67", version, null);
+        List<String[]> lists = new ArrayList<>();
+        collectPlaylists(new JSONObject(json), lists);
+        if (lists.isEmpty()) throw new Exception("aucune playlist de classement");
+        String[] best = null;
+        int bestScore = -1;
+        for (String[] l : lists) {
+            String t = l[1].toLowerCase();
+            int sc = (t.contains("100") ? 4 : 0) + (t.contains("titre") || t.contains("song") || t.contains("chanson") ? 2 : 0)
+                    + (t.contains("clip") || t.contains("vid") ? 1 : 0);
+            if (sc > bestScore) { bestScore = sc; best = l; }
+        }
+        PlaylistInfo pl = PlaylistInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/playlist?list=" + best[0]);
+        List<Song> out = new ArrayList<>();
+        Set<String> ids = new HashSet<>();
+        for (StreamInfoItem it : pl.getRelatedItems()) {
+            if (out.size() >= MAX) break;
+            String[] at = split(it.getName(), it.getUploaderName());
+            add(out, ids, at[0], at[1], 0, 0, out.size() + 1);
+        }
+        return out;
+    }
+
+    /** Playlists des carrousels de la page Classements : {id, titre}. */
+    private static void collectPlaylists(Object node, List<String[]> out) {
+        if (node instanceof JSONObject) {
+            JSONObject o = (JSONObject) node;
+            JSONObject item = o.optJSONObject("musicTwoRowItemRenderer");
+            if (item != null) {
+                JSONObject nav = item.optJSONObject("navigationEndpoint");
+                JSONObject be = nav != null ? nav.optJSONObject("browseEndpoint") : null;
+                String id = be != null ? be.optString("browseId", "") : "";
+                if (id.startsWith("VLPL") || id.startsWith("VLOL")) {
+                    JSONObject title = item.optJSONObject("title");
+                    JSONArray runs = title != null ? title.optJSONArray("runs") : null;
+                    JSONObject r0 = runs != null ? runs.optJSONObject(0) : null;
+                    out.add(new String[]{id.substring(2), r0 != null ? r0.optString("text", "") : ""});
+                }
+            }
+            JSONArray names = o.names();
+            if (names == null) return;
+            for (int i = 0; i < names.length(); i++) collectPlaylists(o.opt(names.optString(i)), out);
+        } else if (node instanceof JSONArray) {
+            JSONArray a = (JSONArray) node;
+            for (int i = 0; i < a.length(); i++) collectPlaylists(a.opt(i), out);
+        }
+    }
+
+    // ---------- YouTube Charts ----------
+
+    private static List<Song> charts(String country, String type, int minYear, String[] page) throws Exception {
+        String key = page != null ? page[0] : null;
+        String ver = page != null && page[1] != null ? page[1] : "2.0";
+        String visitor = page != null ? page[2] : null;
         JSONObject client = new JSONObject()
-                .put("clientName", "WEB_MUSIC_ANALYTICS").put("clientVersion", "2.0")
+                .put("clientName", "WEB_MUSIC_ANALYTICS").put("clientVersion", ver)
                 .put("hl", "fr").put("gl", "global".equals(country) ? "FR" : country.toUpperCase()).put("utcOffsetMinutes", 0);
         String query = "perspective=CHART_DETAILS&chart_params_country_code=" + country
                 + "&chart_params_chart_type=" + type
@@ -120,20 +238,8 @@ public final class Trends {
                 .put("context", new JSONObject().put("client", client))
                 .put("browseId", "FEmusic_analytics_charts_home")
                 .put("query", query);
-        Request req = new Request.Builder()
-                .url(CHARTS)
-                .post(RequestBody.create(body.toString().getBytes(StandardCharsets.UTF_8), MediaType.parse("application/json")))
-                .header("Origin", "https://charts.youtube.com")
-                .header("Referer", "https://charts.youtube.com/")
-                .header("X-YouTube-Client-Name", "31")
-                .header("X-YouTube-Client-Version", "2.0")
-                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0")
-                .build();
-        String json;
-        try (Response r = new OkHttpClient().newCall(req).execute()) {
-            if (r.code() != 200 || r.body() == null) throw new Exception("HTTP " + r.code());
-            json = r.body().string();
-        }
+        if (visitor != null) client.put("visitorData", visitor);
+        String json = post(CHARTS + (key != null ? "&key=" + key : ""), body, "https://charts.youtube.com", "31", ver, visitor);
         JSONObject root = new JSONObject(json);
         List<Song> out = new ArrayList<>();
         Set<String> ids = new HashSet<>();
