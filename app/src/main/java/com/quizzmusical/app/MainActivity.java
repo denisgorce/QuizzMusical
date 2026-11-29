@@ -728,7 +728,7 @@ public class MainActivity extends Activity {
                     if (token != trendsToken || screen != SC_TRENDS) return;
                     installTrends(songs);
                     final List<Song> shown = Styles.pool(catalog, "trends", 0);
-                    status.setText((fromCache ? "📴 Hors ligne : liste " + ago(time) : "✅ " + source + " · " + Trends.label(country))
+                    status.setText((fromCache ? "📴 Classement inaccessible, liste enregistrée " + ago(time) + "\n" + source : "✅ " + source + " · " + Trends.label(country))
                             + "\n" + shown.size() + " titres récents, toutes langues");
                     status.setTextColor(fromCache ? Ui.ORANGE : Ui.GREEN);
                     TextView go = ui.button("Jouer avec cette liste  ›", Ui.PINK, Ui.TXT);

@@ -7,6 +7,9 @@ import org.json.JSONObject;
 import org.schabi.newpipe.extractor.InfoItem;
 import org.schabi.newpipe.extractor.ServiceList;
 import org.schabi.newpipe.extractor.StreamingService;
+import org.schabi.newpipe.extractor.kiosk.KioskExtractor;
+import org.schabi.newpipe.extractor.kiosk.KioskList;
+import org.schabi.newpipe.extractor.localization.ContentCountry;
 import org.schabi.newpipe.extractor.playlist.PlaylistInfo;
 import org.schabi.newpipe.extractor.search.SearchInfo;
 import org.schabi.newpipe.extractor.services.youtube.linkHandler.YoutubeSearchQueryHandlerFactory;
@@ -60,16 +63,33 @@ public final class Trends {
         EX.execute(() -> {
             List<Song> out = null;
             String src = null;
+            StringBuilder diag = new StringBuilder();
             int y = Calendar.getInstance().get(Calendar.YEAR);
+            // Codes pays acceptés par YouTube Charts : minuscules sur le site, majuscules dans NewPipe
+            String[] codes = WORLD.equals(country) ? new String[]{"global"} : new String[]{country.toLowerCase(), country.toUpperCase()};
             // Toutes langues confondues ; sorties récentes uniquement (moins de 2 ans, puis 4 ans si la liste est trop courte)
+            search:
             for (int minYear : new int[]{y - 2, y - 4}) {
-                try { out = charts(country, "TRACKS", minYear); src = "Top titres de la semaine"; } catch (Exception ignored) { }
-                if (out != null && out.size() >= 10) break;
-                try { out = charts(country, "TRENDING_VIDEOS", minYear); src = "Clips tendance"; } catch (Exception ignored) { }
-                if (out != null && out.size() >= 10) break;
+                for (String type : new String[]{"TRACKS", "TRENDING_VIDEOS"}) {
+                    for (String code : codes) {
+                        try {
+                            out = charts(code, type, minYear);
+                            src = "TRACKS".equals(type) ? "Top titres de la semaine" : "Clips tendance";
+                            if (out.size() >= 10) break search;
+                            diag.append(type).append(' ').append(code).append(" : ").append(out.size()).append(" titres\n");
+                        } catch (Exception e) {
+                            diag.append(type).append(' ').append(code).append(" : ").append(e.getMessage()).append('\n');
+                        }
+                    }
+                }
+            }
+            if ((out == null || out.size() < 10) && !WORLD.equals(country)) {
+                try { out = kiosk(country, y - 4); src = "Clips tendance (NewPipe)"; }
+                catch (Exception e) { diag.append("Kiosque : ").append(e.getMessage()).append('\n'); }
             }
             if (out == null || out.size() < 10) {
-                try { out = topPlaylist(country); src = "Top 100 YouTube Music"; } catch (Exception ignored) { }
+                try { out = topPlaylist(country); src = "Top 100 YouTube Music"; }
+                catch (Exception e) { diag.append("Playlist : ").append(e.getMessage()).append('\n'); }
             }
             if (out != null && out.size() >= 10) {
                 long now = System.currentTimeMillis();
@@ -80,9 +100,9 @@ public final class Trends {
             Object[] c = load(ctx, country);
             if (c != null) {
                 @SuppressWarnings("unchecked") List<Song> l = (List<Song>) c[0];
-                cb.ok(l, (String) c[1], true, (Long) c[2]);
+                cb.ok(l, "Détail :\n" + diag.toString().trim(), true, (Long) c[2]);
             } else {
-                cb.err("Classement YouTube Music inaccessible. Vérifie la connexion Internet.");
+                cb.err("Classement YouTube Music inaccessible. Vérifie la connexion Internet.\n\nDétail :\n" + diag.toString().trim());
             }
         });
     }
@@ -92,7 +112,7 @@ public final class Trends {
     private static List<Song> charts(String country, String type, int minYear) throws Exception {
         JSONObject client = new JSONObject()
                 .put("clientName", "WEB_MUSIC_ANALYTICS").put("clientVersion", "2.0")
-                .put("hl", "fr").put("gl", WORLD.equals(country) ? "FR" : country).put("utcOffsetMinutes", 0);
+                .put("hl", "fr").put("gl", "global".equals(country) ? "FR" : country.toUpperCase()).put("utcOffsetMinutes", 0);
         String query = "perspective=CHART_DETAILS&chart_params_country_code=" + country
                 + "&chart_params_chart_type=" + type
                 + ("TRACKS".equals(type) ? "&chart_params_period_type=WEEKLY" : "");
@@ -196,19 +216,44 @@ public final class Trends {
         return null;
     }
 
+    // ---------- Repli : kiosque "Trending music" de NewPipe (même classement, requête maintenue par NewPipe) ----------
+
+    private static List<Song> kiosk(String country, int minYear) throws Exception {
+        YtAudio.ensureInit();
+        KioskList kl = ServiceList.YouTube.getKioskList();
+        kl.forceContentCountry(new ContentCountry(country.toUpperCase()));
+        KioskExtractor<?> ex = kl.getExtractorById("trending_music", null);
+        ex.fetchPage();
+        List<Song> out = new ArrayList<>();
+        Set<String> ids = new HashSet<>();
+        for (Object o : ex.getInitialPage().getItems()) {
+            if (!(o instanceof StreamInfoItem) || out.size() >= MAX) continue;
+            StreamInfoItem s = (StreamInfoItem) o;
+            int year = 0;
+            try { if (s.getUploadDate() != null) year = s.getUploadDate().offsetDateTime().getYear(); } catch (Exception ignored) { }
+            String[] at = split(s.getName(), s.getUploaderName());
+            add(out, ids, at[0], at[1], year, minYear, out.size() + 1);
+        }
+        return out;
+    }
+
     // ---------- Repli : playlist "Top 100" de YouTube Music ----------
 
     private static List<Song> topPlaylist(String country) throws Exception {
         YtAudio.ensureInit();
         StreamingService yt = ServiceList.YouTube;
-        String q = WORLD.equals(country) ? "Top 100 Songs Global" : "Top 100 Songs France";
+        boolean world = WORLD.equals(country);
+        String q = world ? "Top 100 Songs Global" : "Top 100 Songs France";
         SearchInfo info = SearchInfo.getInfo(yt, yt.getSearchQHFactory()
                 .fromQuery(q, Collections.singletonList(YoutubeSearchQueryHandlerFactory.MUSIC_PLAYLISTS), ""));
         String url = null;
         for (InfoItem it : info.getRelatedItems()) {
             // Uniquement la playlist officielle du classement (pas une compilation de chansons françaises)
-            if (it.getInfoType() == InfoItem.InfoType.PLAYLIST && it.getName() != null
-                    && it.getName().trim().equalsIgnoreCase(q)) { url = it.getUrl(); break; }
+            if (it.getInfoType() != InfoItem.InfoType.PLAYLIST || it.getName() == null) continue;
+            String n = it.getName().toLowerCase();
+            boolean chart = n.contains("top 100") && (n.contains("song") || n.contains("titre") || n.contains("chanson"));
+            boolean place = world ? (n.contains("global") || n.contains("monde") || n.contains("world")) : n.contains("france");
+            if (chart && place && !n.contains("français") && !n.contains("francais") && !n.contains("french")) { url = it.getUrl(); break; }
         }
         if (url == null) throw new Exception("Playlist introuvable");
         PlaylistInfo pl = PlaylistInfo.getInfo(yt, url);
